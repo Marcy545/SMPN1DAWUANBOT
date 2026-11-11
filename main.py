@@ -205,20 +205,40 @@ def auto_absensi(req: TextReq):
             jam_mulai = min([w.split("-")[0] for w in slot_ditemukan])
             jam_selesai = max([w.split("-")[1] for w in slot_ditemukan])
 
+    # Deteksi jam manual jika diketik di teks (misal: jam 7:15 - 8:45)
     if not jam_mulai:
         m_jam = re.search(r"(\d{1,2}[:.]\d{2})\s*(?:-|s/d|sampai)\s*(\d{1,2}[:.]\d{2})", text_lower)
         if m_jam:
             jam_mulai = m_jam.group(1).replace(":", ".").zfill(5)
             jam_selesai = m_jam.group(2).replace(":", ".").zfill(5)
 
-    def extract_names_for_category(keyword):
-        pattern = rf"\b{keyword}\b\s*[:-]?\s*(.*?)(?=\bizin\b|\bsakit\b|\balfa\b|\bhadir\b|$)"
-        match = re.search(pattern, text_lower)
-        if match:
-            raw_names = match.group(1)
-            names = re.split(r',|\bdan\b|\bserta\b', raw_names)
-            return [n.strip() for n in names if len(n.strip()) > 2 and n.strip() not in ["nihil", "tidak ada", "-", "kosong"]]
-        return []
+    # PARSER PINTAR BERBASIS KOMA (Mendukung "nama izin" maupun "izin nama")
+    izin_names, sakit_names, alfa_names = [], [], []
+    segments = text_lower.split(',')
+    
+    for seg in segments:
+        seg = seg.strip()
+        if 'izin' in seg:
+            clean_seg = seg.replace('izin', '').strip()
+            parts = re.split(r'\bdan\b|\bserta\b', clean_seg)
+            for p in parts:
+                p_clean = p.strip()
+                if len(p_clean) > 1 and p_clean not in ["nihil", "tidak ada", "-", "kosong"]:
+                    izin_names.append(p_clean)
+        elif 'sakit' in seg:
+            clean_seg = seg.replace('sakit', '').strip()
+            parts = re.split(r'\bdan\b|\bserta\b', clean_seg)
+            for p in parts:
+                p_clean = p.strip()
+                if len(p_clean) > 1 and p_clean not in ["nihil", "tidak ada", "-", "kosong"]:
+                    sakit_names.append(p_clean)
+        elif 'alfa' in seg or 'alpha' in seg:
+            clean_seg = seg.replace('alfa', '').replace('alpha', '').strip()
+            parts = re.split(r'\bdan\b|\bserta\b', clean_seg)
+            for p in parts:
+                p_clean = p.strip()
+                if len(p_clean) > 1 and p_clean not in ["nihil", "tidak ada", "-", "kosong"]:
+                    alfa_names.append(p_clean)
 
     return {
         "status": "success",
@@ -230,8 +250,8 @@ def auto_absensi(req: TextReq):
             "hari_dibaca": hari_ini,
             "jamMulai": jam_mulai,
             "jamSelesai": jam_selesai,
-            "izin": extract_names_for_category("izin"),
-            "sakit": extract_names_for_category("sakit"),
-            "alfa": extract_names_for_category("alfa")
+            "izin": izin_names,
+            "sakit": sakit_names,
+            "alfa": alfa_names
         }
     }
