@@ -55,12 +55,6 @@ def _menit(hhmm):
 
 
 def pilih_slot(jadwal, kode, kelas, hari, menit_sekarang):
-    """
-    jadwal: baris jadwal [{kode, kelas, hari, waktu 'HH.MM-HH.MM', jam_ke, mapel}]
-    Pilih satu 'rangkaian jam berurutan' milik guru di kelas itu hari ini:
-    yang sedang berlangsung, atau yang terakhir mulai sebelum sekarang, atau yang pertama.
-    Return (jam_mulai, jam_selesai, mapel) atau (None, None, None).
-    """
     rows = [j for j in jadwal
             if str(j.get("kode")) == str(kode) and j.get("kelas") == kelas and j.get("hari") == hari]
     if not rows:
