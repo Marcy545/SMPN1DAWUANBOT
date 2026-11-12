@@ -1,108 +1,147 @@
-# scheduler.py
 import random
-import config as C
+import re
 
-def is_conflict(hari, waktu, nip, kelas, current_schedules):
-    """Mengecek apakah ada bentrok pada jam dan hari tertentu."""
-    for j in current_schedules:
-        if j["hari"] == hari and j["waktu"] == waktu:
-            if j["nip"] == nip or j["kelas"] == kelas:
-                return True
+
+def to_minutes(value):
+    m = re.fullmatch(r"\s*(\d{1,2})[.:](\d{2})\s*", str(value))
+    if not m:
+        raise ValueError(f"Format waktu tidak valid: {value}")
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def parse_interval(value):
+    p = re.split(r"\s*-\s*", str(value))
+    if len(p) != 2:
+        raise ValueError(f"Format slot tidak valid: {value}")
+    a, b = map(to_minutes, p)
+    if b <= a:
+        raise ValueError(f"Waktu selesai harus setelah mulai: {value}")
+    return a, b
+
+
+def chunks(jp):
+    # Blok 2–3 JP; hindari sisa 1 JP jika dapat dibagi menjadi 2+2.
+    if jp <= 0:
+        return []
+    if jp == 1:
+        return [1]
+    if jp == 2:
+        return [2]
+    if jp == 3:
+        return [3]
+    if jp == 4:
+        return [2, 2]
+    if jp == 5:
+        return [3, 2]
+    if jp == 6:
+        return [3, 3]
+    result = []
+    while jp > 6:
+        result.append(3)
+        jp -= 3
+    return result + chunks(jp)
+
+
+def normalise_slots(slots_by_day):
+    result = {}
+    for day, values in slots_by_day.items():
+        day_rows = []
+        for idx, item in enumerate(values, start=1):
+            if isinstance(item, dict):
+                day_rows.append({"jam_ke": int(item.get("jam_ke") or idx), "waktu": item["waktu"]})
+            else:
+                day_rows.append({"jam_ke": idx, "waktu": str(item)})
+        day_rows.sort(key=lambda x: x["jam_ke"])
+        result[day] = day_rows
+    return result
+
+
+def build_blocks(assignments):
+    blocks = []
+    for a in assignments:
+        for size in chunks(int(a["jp"])):
+            blocks.append({**a, "size": size})
+    return blocks
+
+
+def overlaps(a, b):
+    a0, a1 = parse_interval(a["waktu"])
+    b0, b1 = parse_interval(b["waktu"])
+    return a0 < b1 and b0 < a1
+
+
+def conflicts(row, occupied):
+    for old in occupied:
+        if old.get("hari") != row.get("hari") or not overlaps(row, old):
+            continue
+        if str(old.get("kelas", "")).upper() == str(row.get("kelas", "")).upper():
+            return True
+        if str(old.get("kode", "")) == str(row.get("kode", "")):
+            return True
     return False
 
-def get_chunks(total_jp):
-    """
-    Memecah total JP menjadi blok jam berurutan (maksimal 3 jam berturut-turut agar siswa tidak jenuh).
-    """
-    if total_jp == 6: return [3, 3]
-    if total_jp == 5: return [3, 2] 
-    if total_jp == 4: return [2, 2]
-    if total_jp == 3: return [3]
-    if total_jp == 2: return [2]
-    if total_jp == 1: return [1]
-    
-    # Fallback untuk beban jam tak terduga (di atas 6 JP)
-    chunks = []
-    while total_jp > 0:
-        if total_jp >= 3:
-            chunks.append(3)
-            total_jp -= 3
-        elif total_jp == 2:
-            chunks.append(2)
-            total_jp -= 2
-        else:
-            chunks.append(1)
-            total_jp -= 1
-    return chunks
 
-def plot(kode, mapel, quotas, existing=None, seed=None):
-    if seed: random.seed(seed)
-    
-    schedules = (existing or []) + C.default_schedule_rows()
-    results = []
-    warnings = []
-    
-    for kelas, req_jp in quotas.items():
-        # 1. Pecah beban JP ke dalam blok berurutan (Contoh: 5 JP -> [3, 2])
-        chunks = get_chunks(req_jp)
-        random.shuffle(chunks) # Acak urutan blok agar tidak selalu [3, 2], bisa [2, 3]
-        
-        hari_list = list(C.SLOTS.keys())
-        random.shuffle(hari_list)
-        
-        terplot = 0
-        
-        for chunk in chunks:
-            chunk_plotted = False
-            
-            # 2. Cari hari yang memiliki kapasitas berurutan sebanyak nilai chunk (misal: butuh 3 berurutan)
-            for hari in hari_list:
-                slots = C.SLOTS[hari]
-                
-                # Cari semua kemungkinan indeks waktu berurutan di hari tersebut
-                # Jika hari ini punya 8 slot dan kita butuh 3 berurutan, batas awal pencarian adalah indeks ke-5.
-                start_indices = list(range(len(slots) - chunk + 1))
-                random.shuffle(start_indices)
-                
-                for start_idx in start_indices:
-                    is_free = True
-                    # Ambil paket slot waktu secara berurutan sesuai ukuran chunk
-                    block_slots = slots[start_idx : start_idx + chunk]
-                    
-                    # 3. Validasi: Apakah di paket waktu ini ada yang bentrok?
-                    for waktu in block_slots:
-                        if is_conflict(hari, waktu, kode, kelas, schedules):
-                            is_free = False
-                            break
-                            
-                    # 4. Jika seluruh jam di paket ini AMAN, maka plot semuanya
-                    if is_free:
-                        for waktu in block_slots:
-                            new_plot = {"hari": hari, "waktu": waktu, "nip": kode, "mapel": mapel, "kelas": kelas}
-                            results.append(new_plot)
-                            schedules.append(new_plot)
-                            terplot += 1
-                        
-                        chunk_plotted = True
-                        break # Selesai plot blok ini, hentikan pencarian index waktu
-                        
-                if chunk_plotted:
-                    break # Pindah ke blok (chunk) selanjutnya, cari di hari yang baru
-            
-            if not chunk_plotted:
-                warnings.append(f"Gagal memplot {chunk} JP berurutan untuk {kelas}. Terhalang bentrok atau jadwal kegiatan.")
-        
-        # Validasi kegagalan plotting per kelas
-        if terplot == 0:
-            return {"status": "failed", "message": f"Gagal total memplot jadwal {kelas}.", "warnings": warnings}
-            
-    # Merapikan output berdasarkan urutan hari dan waktu agar cantik saat disajikan ke Google Sheets
-    results.sort(key=lambda x: (list(C.SLOTS.keys()).index(x['hari']), C.SLOTS[x['hari']].index(x['waktu'])))
-    
-    return {
-        "status": "success", 
-        "rows": results, 
-        "summary": {"total_kelas": len(quotas), "total_jp": sum(quotas.values())}, 
-        "warnings": warnings, 
-        "level": 1
-    }
+def candidates_for(day, slots, size):
+    out = []
+    for i in range(len(slots) - size + 1):
+        block = slots[i:i + size]
+        # Blok hanya boleh berisi slot berurutan secara waktu; jeda istirahat memutus blok.
+        if all(parse_interval(block[j]["waktu"])[1] == parse_interval(block[j + 1]["waktu"])[0]
+               and block[j + 1]["jam_ke"] == block[j]["jam_ke"] + 1 for j in range(size - 1)):
+            out.append((day, block))
+    return out
+
+
+def plot_all(assignments, slots_by_day, seed=None, attempts=80):
+    slots = normalise_slots(slots_by_day)
+    if not slots:
+        return {"status": "failed", "message": "Master slot kosong.", "rows": []}
+    if not assignments:
+        return {"status": "failed", "message": "Tidak ada penugasan untuk diplot.", "rows": []}
+    blocks = build_blocks(assignments)
+    rng = random.Random(seed)
+    best_message = "Tidak ditemukan kombinasi slot yang memenuhi seluruh penugasan."
+    for _ in range(max(1, attempts)):
+        order = blocks[:]
+        rng.shuffle(order)
+        # Blok panjang lebih sulit ditempatkan; prioritaskan lebih dahulu.
+        order.sort(key=lambda x: x["size"], reverse=True)
+        occupied, placed, failed = [], [], False
+        for block in order:
+            options = []
+            for day, day_slots in slots.items():
+                options.extend(candidates_for(day, day_slots, block["size"]))
+            rng.shuffle(options)
+            found = False
+            for day, group in options:
+                rows = [{"hari": day, "waktu": slot["waktu"], "kelas": block["kelas"],
+                         "nip": block.get("nip", ""), "kode": int(block["kode"]),
+                         "guru": block.get("guru", ""), "mapel": block["mapel"],
+                         "jam_ke": int(slot["jam_ke"]), "jumlah_jam": int(block["jp"])} for slot in group]
+                if all(not conflicts(r, occupied + rows[:i]) for i, r in enumerate(rows)):
+                    occupied.extend(rows)
+                    placed.extend(rows)
+                    found = True
+                    break
+            if not found:
+                failed = True
+                best_message = (f"Tidak ditemukan slot untuk guru {block.get('guru')} "
+                                f"({block['mapel']}, kelas {block['kelas']}, blok {block['size']} JP).")
+                break
+        if not failed:
+            day_order = list(slots.keys())
+            placed.sort(key=lambda r: (day_order.index(r["hari"]), r["jam_ke"], r["kelas"], r["kode"]))
+            per_day, per_teacher, per_class = {}, {}, {}
+            for r in placed:
+                per_day[r["hari"]] = per_day.get(r["hari"], 0) + 1
+                per_teacher.setdefault(str(r["kode"]), 0)
+                per_teacher[str(r["kode"])] += 1
+                per_class.setdefault(r["kelas"], 0)
+                per_class[r["kelas"]] += 1
+            return {"status": "success", "rows": placed,
+                    "summary": {"total_jp": len(placed), "total_penugasan": len(assignments),
+                                "total_guru": len({a['kode'] for a in assignments}),
+                                "total_kelas": len({a['kelas'] for a in assignments}),
+                                "per_hari": per_day, "per_guru": per_teacher, "per_kelas": per_class}}
+    return {"status": "failed", "message": best_message, "rows": [],
+            "warnings": ["Tidak ada jadwal parsial yang dikembalikan; jadwal lama tetap dipertahankan."]}

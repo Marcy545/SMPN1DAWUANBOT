@@ -1,7 +1,5 @@
-fastapi
-uvicorn
-pydantic
-gspread
-google-auth
-spacy
-rapidfuzz
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.5
+rapidfuzz>=3.6
+spacy>=3.7
