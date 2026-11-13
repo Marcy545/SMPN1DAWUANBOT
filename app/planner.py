@@ -1,34 +1,146 @@
 def validate_assignments(master):
-    teachers = {int(g["kode"]): g for g in master.get("guru", []) if str(g.get("kode", "")).strip()}
-    subjects = set((master.get("mapel_jp") or {}).keys())
-    classes = set(master.get("kelas", []))
+    teachers = {
+        int(g["kode"]): g
+        for g in master.get("guru", [])
+        if str(g.get("kode", "")).strip().isdigit()
+    }
+
+    subject_map = {
+        str(name).strip().lower(): str(name).strip()
+        for name in (master.get("mapel_jp") or {}).keys()
+    }
+
+    class_map = {
+        str(kelas).strip().lower(): str(kelas).strip()
+        for kelas in master.get("kelas", [])
+    }
+
     assignments = master.get("penugasan", [])
+
     if not assignments:
-        return {"status": "failed", "message": "Sheet Penugasan masih kosong. Input penugasan guru melalui Telegram terlebih dahulu."}
-    seen = set()
+        return {
+            "status": "failed",
+            "message": (
+                "Sheet Penugasan masih kosong. "
+                "Input penugasan guru melalui Telegram terlebih dahulu."
+            )
+        }
+
+    seen_teacher_assignment = set()
+    seen_subject_class = {}
+
     clean = []
-    for i, a in enumerate(assignments, start=2):
+
+    for i, assignment in enumerate(assignments, start=2):
         try:
-            kode, jp = int(a.get("kode")), int(a.get("jp"))
+            kode = int(assignment.get("kode"))
+            jp = int(assignment.get("jp"))
         except (TypeError, ValueError):
-            return {"status": "failed", "message": f"Baris Penugasan {i}: Kode dan JP harus berupa angka."}
-        mapel, kelas = str(a.get("mapel", "")).strip(), str(a.get("kelas", "")).strip()
+            return {
+                "status": "failed",
+                "message": (
+                    f"Baris Penugasan {i}: "
+                    "Kode guru dan JP harus berupa angka."
+                )
+            }
+
+        mapel_input = str(assignment.get("mapel", "")).strip()
+        kelas_input = str(assignment.get("kelas", "")).strip()
+
+        mapel_key = mapel_input.lower()
+        kelas_key = kelas_input.lower()
+
         if kode not in teachers:
-            return {"status": "failed", "message": f"Baris Penugasan {i}: kode guru {kode} tidak ditemukan."}
-        if mapel not in subjects:
-            return {"status": "failed", "message": f"Baris Penugasan {i}: mapel '{mapel}' tidak ditemukan."}
-        if kelas not in classes:
-            return {"status": "failed", "message": f"Baris Penugasan {i}: kelas '{kelas}' tidak ditemukan."}
+            return {
+                "status": "failed",
+                "message": (
+                    f"Baris Penugasan {i}: "
+                    f"Kode guru {kode} tidak ditemukan."
+                )
+            }
+
+        if mapel_key not in subject_map:
+            return {
+                "status": "failed",
+                "message": (
+                    f"Baris Penugasan {i}: "
+                    f"Mapel '{mapel_input}' tidak ditemukan."
+                )
+            }
+
+        if kelas_key not in class_map:
+            return {
+                "status": "failed",
+                "message": (
+                    f"Baris Penugasan {i}: "
+                    f"Kelas '{kelas_input}' tidak ditemukan."
+                )
+            }
+
         if jp < 1 or jp > 10:
-            return {"status": "failed", "message": f"Baris Penugasan {i}: JP harus 1–10."}
-        key = (kode, mapel.lower(), kelas.lower())
-        if key in seen:
-            return {"status": "failed", "message": f"Penugasan ganda untuk kode {kode}, {mapel}, {kelas}. Hapus duplikasi sebelum plotting."}
-        seen.add(key)
+            return {
+                "status": "failed",
+                "message": (
+                    f"Baris Penugasan {i}: "
+                    "JP harus berada pada rentang 1–10."
+                )
+            }
+
+        mapel = subject_map[mapel_key]
+        kelas = class_map[kelas_key]
+
+        # Cegah penugasan identik untuk guru yang sama.
+        teacher_key = (kode, mapel_key, kelas_key)
+
+        if teacher_key in seen_teacher_assignment:
+            return {
+                "status": "failed",
+                "message": (
+                    f"Penugasan ganda: guru kode {kode}, "
+                    f"mapel {mapel}, kelas {kelas}. "
+                    "Periksa Sheet Penugasan."
+                )
+            }
+
+        seen_teacher_assignment.add(teacher_key)
+
+        # Cegah dua guru berbeda mengajar mapel yang sama
+        # pada kelas yang sama.
+        subject_class_key = (mapel_key, kelas_key)
+
+        if subject_class_key in seen_subject_class:
+            previous_teacher = seen_subject_class[subject_class_key]
+
+            if previous_teacher != kode:
+                return {
+                    "status": "failed",
+                    "message": (
+                        f"Konflik penugasan: {mapel} kelas {kelas} "
+                        f"terdaftar untuk guru kode {previous_teacher} "
+                        f"dan {kode}. Periksa pembagian guru."
+                    )
+                }
+
+        seen_subject_class[subject_class_key] = kode
+
         teacher = teachers[kode]
-        clean.append({"kode": kode, "nip": str(teacher.get("nip") or ""), "guru": teacher.get("nama", ""),
-                      "mapel": mapel, "kelas": kelas, "jp": jp})
-    return {"status": "success", "assignments": clean,
-            "summary": {"total_penugasan": len(clean), "total_jp": sum(x["jp"] for x in clean),
-                        "total_guru": len({x['kode'] for x in clean}),
-                        "total_kelas": len({x['kelas'] for x in clean})}}
+
+        clean.append({
+            "kode": kode,
+            "nip": str(teacher.get("nip") or ""),
+            "guru": str(teacher.get("nama") or ""),
+            "mapel": mapel,
+            "kelas": kelas,
+            "jp": jp
+        })
+
+    return {
+        "status": "success",
+        "assignments": clean,
+        "summary": {
+            "total_penugasan": len(clean),
+            "total_jp": sum(x["jp"] for x in clean),
+            "total_guru": len({x["kode"] for x in clean}),
+            "total_kelas": len({x["kelas"] for x in clean})
+        }
+    }
