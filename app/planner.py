@@ -1,3 +1,6 @@
+from collections import defaultdict
+
+
 def validate_assignments(master):
     teachers = {
         int(g["kode"]): g
@@ -5,14 +8,17 @@ def validate_assignments(master):
         if str(g.get("kode", "")).strip().isdigit()
     }
 
-    subject_map = {
-        str(name).strip().lower(): str(name).strip()
-        for name in (master.get("mapel_jp") or {}).keys()
-    }
+    # Simpan nama mapel resmi beserta standar JP dari sheet Mapel
+    subject_map = {}
+    for name, std_jp in (master.get("mapel_jp") or {}).items():
+        clean_name = str(name).strip()
+        if clean_name and int(std_jp) > 0:
+            subject_map[clean_name.lower()] = (clean_name, int(std_jp))
 
     class_map = {
         str(kelas).strip().lower(): str(kelas).strip()
         for kelas in master.get("kelas", [])
+        if str(kelas).strip()
     }
 
     assignments = master.get("penugasan", [])
@@ -28,6 +34,8 @@ def validate_assignments(master):
 
     seen_teacher_assignment = set()
     seen_subject_class = {}
+    teacher_totals = defaultdict(int)
+    class_totals = defaultdict(int)
 
     clean = []
 
@@ -64,7 +72,7 @@ def validate_assignments(master):
                 "status": "failed",
                 "message": (
                     f"Baris Penugasan {i}: "
-                    f"Mapel '{mapel_input}' tidak ditemukan."
+                    f"Mapel '{mapel_input}' tidak ditemukan di sheet Mapel."
                 )
             }
 
@@ -73,25 +81,24 @@ def validate_assignments(master):
                 "status": "failed",
                 "message": (
                     f"Baris Penugasan {i}: "
-                    f"Kelas '{kelas_input}' tidak ditemukan."
+                    f"Kelas '{kelas_input}' tidak ditemukan di sheet Kelas."
                 )
             }
 
-        if jp < 1 or jp > 10:
+        mapel, expected_jp = subject_map[mapel_key]
+        kelas = class_map[kelas_key]
+
+        # Validasi kecocokan JP dengan standar di sheet Mapel
+        if jp != expected_jp:
             return {
                 "status": "failed",
                 "message": (
-                    f"Baris Penugasan {i}: "
-                    "JP harus berada pada rentang 1–10."
+                    f"Baris Penugasan {i}: JP {mapel} kelas {kelas} "
+                    f"tercatat {jp} JP, seharusnya {expected_jp} JP sesuai sheet Mapel."
                 )
             }
 
-        mapel = subject_map[mapel_key]
-        kelas = class_map[kelas_key]
-
-        # Cegah penugasan identik untuk guru yang sama.
         teacher_key = (kode, mapel_key, kelas_key)
-
         if teacher_key in seen_teacher_assignment:
             return {
                 "status": "failed",
@@ -101,16 +108,11 @@ def validate_assignments(master):
                     "Periksa Sheet Penugasan."
                 )
             }
-
         seen_teacher_assignment.add(teacher_key)
 
-        # Cegah dua guru berbeda mengajar mapel yang sama
-        # pada kelas yang sama.
         subject_class_key = (mapel_key, kelas_key)
-
         if subject_class_key in seen_subject_class:
             previous_teacher = seen_subject_class[subject_class_key]
-
             if previous_teacher != kode:
                 return {
                     "status": "failed",
@@ -120,10 +122,11 @@ def validate_assignments(master):
                         f"dan {kode}. Periksa pembagian guru."
                     )
                 }
-
         seen_subject_class[subject_class_key] = kode
 
         teacher = teachers[kode]
+        teacher_totals[kode] += jp
+        class_totals[kelas] += jp
 
         clean.append({
             "kode": kode,
@@ -133,6 +136,30 @@ def validate_assignments(master):
             "kelas": kelas,
             "jp": jp
         })
+
+    # Cek total kapasitas slot mingguan jika master slots tersedia
+    slots = master.get("slots") or {}
+    if slots:
+        total_weekly_slots = sum(len(v) for v in slots.values())
+        for kode, total in teacher_totals.items():
+            if total > total_weekly_slots:
+                nama_guru = teachers[kode].get("nama", f"Kode {kode}")
+                return {
+                    "status": "failed",
+                    "message": (
+                        f"Beban guru {nama_guru} ({total} JP) melebihi "
+                        f"total slot seminggu ({total_weekly_slots} JP)."
+                    )
+                }
+        for kelas, total in class_totals.items():
+            if total > total_weekly_slots:
+                return {
+                    "status": "failed",
+                    "message": (
+                        f"Total pelajaran kelas {kelas} ({total} JP) melebihi "
+                        f"total slot seminggu ({total_weekly_slots} JP)."
+                    )
+                }
 
     return {
         "status": "success",

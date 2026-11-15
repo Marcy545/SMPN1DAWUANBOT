@@ -3,3 +3,4 @@ uvicorn[standard]>=0.29
 pydantic>=2.5
 rapidfuzz>=3.6
 spacy>=3.7
+ortools>=9.9
