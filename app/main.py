@@ -82,7 +82,7 @@ class TextReq(BaseReq):
 
 class PlotReq(BaseReq):
     seed: Optional[int] = None
-    attempts: int = 80
+    attempts: int = 1000
 
 
 class AbsenReq(BaseReq):
@@ -131,8 +131,7 @@ def auto_plot(req: PlotReq):
         return {"status": "failed", "message": result.get("message"),
                 "warnings": result.get("warnings", []), "assignment_summary": validation["summary"]}
     return {"status": "success", "data": result["rows"], "summary": result["summary"],
-            "assignment_summary": validation["summary"], "warnings": []}
-
+            "assignment_summary": validation["summary"], "warnings": result.get("warnings", [])}
 
 def _now_wib(simulated):
     """Waktu WIB saat ini; `simulated` berformat 'Senin 07.50' hanya untuk pengujian."""
