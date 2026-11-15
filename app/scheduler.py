@@ -209,9 +209,10 @@ def _solve_matrix_cpsat(
             model.Add(day_jp_sum <= max_day_jp * yd)
 
             # Tahap 1: 1 blok jam_ke utuh per hari pertemuan
-            # Tahap 2: pertemuan 3 JP boleh terbagi 2 blok (2 JP + 1 JP) di hari yang sama
+            # Tahap 2: pertemuan 3 JP boleh terbagi 2 blok (2 JP + 1 JP) di hari yang sama,
+            # sedangkan pertemuan 1 JP atau 2 JP tetap 1 blok utuh.
             model.Add(day_runs_sum >= yd)
-            if allow_split_3_same_day:
+            if allow_split_3_same_day and max_day_jp >= 3:
                 model.Add(day_runs_sum <= day_jp_sum - yd)
             else:
                 model.Add(day_runs_sum == yd)
@@ -356,7 +357,7 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
         slots,
         seed=seed,
         allow_split_3_same_day=False,
-        time_limit_sec=15.0,
+        time_limit_sec=10.0,
     )
     if res1["status"] == "success":
         res1["warnings"] = []
@@ -368,7 +369,7 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
         slots,
         seed=seed,
         allow_split_3_same_day=True,
-        time_limit_sec=20.0,
+        time_limit_sec=25.0,
     )
     if res2["status"] == "success":
         res2["warnings"] = [
