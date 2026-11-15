@@ -89,7 +89,11 @@ def candidates_for(day, slots, size):
     out = []
     for i in range(len(slots) - size + 1):
         block = slots[i:i + size]
-        if all(block[j + 1]["jam_ke"] == block[j]["jam_ke"] + 1 for j in range(size - 1)):
+        if all(
+            block[j + 1]["jam_ke"] == block[j]["jam_ke"] + 1
+            and block[j + 1]["start"] == block[j]["end"]
+            for j in range(size - 1)
+        ):
             out.append(block)
     return out
 
