@@ -2,6 +2,9 @@ import random
 import re
 from collections import defaultdict
 
+# =========================================================
+# 1. KONVERSI WAKTU
+# =========================================================
 def to_minutes(value):
     m = re.fullmatch(r"\s*(\d{1,2})[.:](\d{2})\s*", str(value))
     if not m:
@@ -17,7 +20,14 @@ def parse_interval(value):
         raise ValueError(f"Waktu selesai harus setelah mulai: {value}")
     return a, b
 
-def chunks(jp):
+
+# =========================================================
+# 2. PEMBAGIAN JUMLAH JP (STRICT & FLEXIBLE)
+# =========================================================
+def chunks_strict(jp):
+    """
+    Aturan KETAT: Mempertahankan blok 3 JP jika memungkinkan.
+    """
     if jp <= 0: return []
     if jp == 1: return [1]
     if jp == 2: return [2]
@@ -29,8 +39,28 @@ def chunks(jp):
     while jp > 6:
         result.append(3)
         jp -= 3
-    return result + chunks(jp)
+    return result + chunks_strict(jp)
 
+def chunks_flexible(jp):
+    """
+    Aturan LONGGAR: Maksimal 2 JP (Dipakai sebagai cadangan penyelamat/fallback 
+    jika sistem terjebak di sisa jam hari seperti Jam 7-8).
+    """
+    if jp <= 0: return []
+    result = []
+    while jp > 0:
+        if jp >= 2:
+            result.append(2)
+            jp -= 2
+        else:
+            result.append(1)
+            jp -= 1
+    return result
+
+
+# =========================================================
+# 3. NORMALISASI SLOT JADWAL
+# =========================================================
 def normalise_slots(slots_by_day):
     result = {}
     for day, values in slots_by_day.items():
@@ -54,13 +84,10 @@ def normalise_slots(slots_by_day):
         result[day] = day_rows
     return result
 
-def build_blocks(assignments):
-    blocks = []
-    for a in assignments:
-        for size in chunks(int(a["jp"])):
-            blocks.append({**a, "size": size})
-    return blocks
 
+# =========================================================
+# 4. CEK BENTROK & PENCARIAN KANDIDAT
+# =========================================================
 def overlaps(start_a, end_a, start_b, end_b):
     return start_a < end_b and start_b < end_a
 
@@ -68,37 +95,34 @@ def candidates_for(day, slots, size):
     out = []
     for i in range(len(slots) - size + 1):
         block = slots[i:i + size]
-        # Syarat: Urutan jam logis. Boleh terpotong jam istirahat.
+        # Syarat Utama: Jam_ke berurutan secara logis. 
+        # Boleh terpotong jam istirahat sekolah tanpa menyebabkan error.
         if all(block[j + 1]["jam_ke"] == block[j]["jam_ke"] + 1 for j in range(size - 1)):
             out.append(block)
     return out
 
-def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
-    slots = normalise_slots(slots_by_day)
-    if not slots:
-        return {"status": "failed", "message": "Master slot kosong.", "rows": []}
-    if not assignments:
-        return {"status": "failed", "message": "Tidak ada penugasan untuk diplot.", "rows": []}
-    
-    blocks = build_blocks(assignments)
+
+# =========================================================
+# 5. ALGORITMA PENJADWALAN INTI
+# =========================================================
+def _core_plot(assignments, slots, candidate_pool, seed, attempts, strict_mode):
+    blocks = []
+    for a in assignments:
+        sizes = chunks_strict(int(a["jp"])) if strict_mode else chunks_flexible(int(a["jp"]))
+        for size in sizes:
+            blocks.append({**a, "size": size})
+            
     rng = random.Random(seed)
     best_message = "Tidak ditemukan kombinasi slot yang memenuhi seluruh penugasan."
-    
-    # Pre-kalkulasi kandidat slot agar tidak diproses berulang-ulang (Sangat cepat)
-    candidate_pool = {}
-    for day, day_slots in slots.items():
-        for size in [1, 2, 3]:
-            candidate_pool[(day, size)] = candidates_for(day, day_slots, size)
     
     for attempt in range(max(1, attempts)):
         order = blocks[:]
         rng.shuffle(order)
         order.sort(key=lambda x: x["size"], reverse=True)
         
-        # Tracker HashMap super cepat
         teacher_occupied = defaultdict(list)
         class_occupied = defaultdict(list)
-        class_subject_days = set() # Mencegah mapel yang sama diajarkan 2x di hari yang sama
+        class_subject_days = set() # Anti-numpuk: 1 mapel tidak boleh diajarkan 2x di hari yang sama
         
         placed = []
         failed = False
@@ -109,10 +133,8 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
             kelas = block["kelas"].strip().lower()
             mapel = block["mapel"].strip().lower()
             
-            # Kumpulkan opsi hari dan slot yang tersedia
             options = []
             for day in slots.keys():
-                # ANTI-NUMPUK: Lewati hari ini kalau kelas sudah belajar mapel ini
                 if (day, kelas, mapel) in class_subject_days:
                     continue 
                 for group in candidate_pool.get((day, size), []):
@@ -125,6 +147,7 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
                 conflict = False
                 for slot in group:
                     start, end = slot["start"], slot["end"]
+                    
                     # Cek Bentrok Guru
                     for ex_start, ex_end in teacher_occupied[(day, kode)]:
                         if overlaps(start, end, ex_start, ex_end):
@@ -138,7 +161,6 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
                     if conflict: break
                     
                 if not conflict:
-                    # Slot valid ditemukan!
                     rows = []
                     for slot in group:
                         rows.append({
@@ -159,12 +181,10 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
             if not found:
                 failed = True
                 best_message = (f"Tidak ditemukan slot untuk guru {block.get('guru')} "
-                                f"({block['mapel']}, kelas {block['kelas']}, blok {size} JP). "
-                                "Kemungkinan slot penuh atau jadwal tidak seimbang.")
+                                f"({block['mapel']}, kelas {block['kelas']}, blok {size} JP).")
                 break
                 
         if not failed:
-            # Sukses menyusun semua jadwal! Bersihkan data internal 'start' dan 'end'
             for r in placed:
                 r.pop("start", None)
                 r.pop("end", None)
@@ -186,5 +206,34 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
                                 "total_kelas": len({a['kelas'] for a in assignments}),
                                 "per_hari": per_day, "per_guru": per_teacher, "per_kelas": per_class}}
             
-    return {"status": "failed", "message": best_message, "rows": [],
-            "warnings": ["Tidak ada jadwal yang dikembalikan; jadwal lama tetap dipertahankan."]}
+    return {"status": "failed", "message": best_message, "rows": []}
+
+
+# =========================================================
+# 6. EXECUTOR DENGAN STRATEGI FALLBACK
+# =========================================================
+def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
+    slots = normalise_slots(slots_by_day)
+    if not slots or not assignments:
+        return {"status": "failed", "message": "Master data kosong.", "rows": []}
+    
+    # Siapkan keranjang slot hingga ukuran 6 JP
+    candidate_pool = {}
+    for day, day_slots in slots.items():
+        for size in range(1, 7):
+            candidate_pool[(day, size)] = candidates_for(day, day_slots, size)
+    
+    # LANGKAH 1: Coba plot dengan aturan KETAT (Wajib 3 JP dipertahankan)
+    res = _core_plot(assignments, slots, candidate_pool, seed, attempts, strict_mode=True)
+    if res["status"] == "success":
+        return res
+        
+    # LANGKAH 2: Jika gagal karena Gridlock (sisa jam pendek di akhir hari), 
+    # otomatis FALLBACK ke aturan LONGGAR (maksimal 2 JP).
+    res_fallback = _core_plot(assignments, slots, candidate_pool, seed, attempts, strict_mode=False)
+    if res_fallback["status"] == "success":
+        res_fallback["warnings"] = ["Beberapa blok 3 JP otomatis dipecah menjadi 2 JP + 1 JP karena keterbatasan susunan jam kosong di sekolah."]
+        return res_fallback
+        
+    # Jika masih gagal ekstrem, kembalikan pesan error asli
+    return res
