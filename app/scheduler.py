@@ -13,7 +13,7 @@ except ImportError:
 
 
 # =========================================================
-# 1. KONVERSI WAKTU & ATURAN PEMBAGIAN PERTEMUAN
+# 1. KONVERSI WAKTU & PEMBAGIAN PERTEMUAN
 # =========================================================
 def to_minutes(value):
     m = re.fullmatch(r"\s*(\d{1,2})[.:](\d{2})\s*", str(value))
@@ -32,32 +32,27 @@ def parse_interval(value):
     return a, b
 
 
-def meeting_bounds(jp):
+def split_meetings(jp):
     """
-    Mengembalikan (jumlah_hari_pertemuan, min_jp_per_hari, max_jp_per_hari):
-    - 1 JP -> (1 hari, 1, 1)
-    - 2 JP -> (1 hari, 2, 2)
-    - 3 JP -> (1 hari, 3, 3)
-    - 4 JP -> (2 hari, 2, 2) -> [2, 2]
-    - 5 JP -> (2 hari, 2, 3) -> [3, 2]
-    - 6 JP -> (2 hari, 3, 3) -> [3, 3]
+    Membagi total JP penugasan menjadi daftar pertemuan (1 pertemuan = 1 hari):
+    - 1 JP -> [1]
+    - 2 JP -> [2]
+    - 3 JP -> [3]       (1 hari)
+    - 4 JP -> [2, 2]    (2 hari berbeda)
+    - 5 JP -> [3, 2]    (2 hari berbeda)
+    - 6 JP -> [3, 3]    (2 hari berbeda)
     """
     if jp <= 0:
-        return 0, 0, 0
-    days = math.ceil(jp / 3)
-    return days, jp // days, math.ceil(jp / days)
-
-
-def split_meetings(jp):
-    days, min_d, max_d = meeting_bounds(jp)
-    if days == 0:
         return []
+    days = math.ceil(jp / 3)
+    min_d = jp // days
+    max_d = math.ceil(jp / days)
     rem = jp - min_d * days
     return [max_d] * rem + [min_d] * (days - rem)
 
 
 # =========================================================
-# 2. NORMALISASI SLOT
+# 2. NORMALISASI SLOT & PEMBENTUKAN KANDIDAT BLOK
 # =========================================================
 def normalise_slots(slots_by_day):
     result = {}
@@ -87,7 +82,7 @@ def overlaps(start_a, end_a, start_b, end_b):
     return start_a < end_b and start_b < end_a
 
 
-def _build_slot_structures(slots):
+def _build_block_candidates(slots, allow_split_3_same_day=False):
     day_names = list(slots.keys())
     flat_slots = []
     day_slot_indices = []
@@ -103,128 +98,164 @@ def _build_slot_structures(slots):
 
     total_slots = len(flat_slots)
 
-    conflict_pairs = []
+    # Peta slot yang waktunya beririsan pada hari yang sama
+    overlapping_slots = defaultdict(set)
     for i in range(total_slots):
+        overlapping_slots[i].add(i)
         for j in range(i + 1, total_slots):
             if flat_slots[i]["day_idx"] == flat_slots[j]["day_idx"]:
                 if overlaps(flat_slots[i]["start"], flat_slots[i]["end"],
                             flat_slots[j]["start"], flat_slots[j]["end"]):
-                    conflict_pairs.append((i, j))
+                    overlapping_slots[i].add(j)
+                    overlapping_slots[j].add(i)
 
-    return day_names, flat_slots, day_slot_indices, total_slots, conflict_pairs
+    # candidate_pool[size] -> list of (d_idx, g_idxs_tuple)
+    candidate_pool = defaultdict(list)
+
+    for d_idx, day in enumerate(day_names):
+        d_slots = slots[day]
+        d_indices = day_slot_indices[d_idx]
+
+        contiguous_by_size = defaultdict(list)
+        for size in range(1, 7):
+            for i in range(len(d_slots) - size + 1):
+                block = d_slots[i:i + size]
+                # Berurutan berdasarkan jam_ke (boleh melintasi jam istirahat)
+                if all(block[j + 1]["jam_ke"] == block[j]["jam_ke"] + 1 for j in range(size - 1)):
+                    g_idxs = tuple(d_indices[i:i + size])
+                    candidate_pool[size].append((d_idx, g_idxs))
+                    contiguous_by_size[size].append(g_idxs)
+
+        # Tahap 2: Pertemuan 3 JP boleh terbagi menjadi 2 JP + 1 JP di HARI YANG SAMA
+        if allow_split_3_same_day:
+            day_splits = []
+            for g2 in contiguous_by_size[2]:
+                for g1 in contiguous_by_size[1]:
+                    if any(s1 in overlapping_slots[s2] for s2 in g2 for s1 in g1):
+                        continue
+                    jk2_start = flat_slots[g2[0]]["jam_ke"]
+                    jk2_end = flat_slots[g2[-1]]["jam_ke"]
+                    jk1 = flat_slots[g1[0]]["jam_ke"]
+                    # Lewati yang bersebelahan karena sudah ada sebagai blok 3 JP utuh
+                    if jk1 == jk2_start - 1 or jk1 == jk2_end + 1:
+                        continue
+                    day_splits.append(tuple(sorted(g2 + g1)))
+
+            # Ambil maksimal 8 pola split terdistribusi per hari agar jumlah variabel tetap ringan
+            if len(day_splits) > 8:
+                step = len(day_splits) / 8.0
+                day_splits = [day_splits[int(i * step)] for i in range(8)]
+
+            for combined_g in day_splits:
+                candidate_pool[3].append((d_idx, combined_g))
+
+    return day_names, flat_slots, total_slots, overlapping_slots, candidate_pool
 
 
 # =========================================================
-# 3. SOLVER UTAMA: CP-SAT MATRIKS SLOT BEBAS SIMETRI
+# 3. SOLVER UTAMA: BLOCK-BASED CP-SAT + SYMMETRY BREAKING
 # =========================================================
-def _solve_matrix_cpsat(
-    assignments,
-    slots,
-    seed,
-    allow_split_3_same_day,
-    time_limit_sec=15.0,
-):
-    day_names, flat_slots, day_slot_indices, total_slots, conflict_pairs = _build_slot_structures(slots)
-    num_days = len(day_names)
-    num_assign = len(assignments)
-
-    model = cp_model.CpModel()
-    rng = random.Random(seed)
-
-    teacher_jp = defaultdict(int)
-    class_jp = defaultdict(int)
-    for a in assignments:
-        jp = int(a["jp"])
-        teacher_jp[int(a["kode"])] += jp
-        class_jp[a["kelas"].strip().lower()] += jp
-
-    assign_order = list(range(num_assign))
-    rng.shuffle(assign_order)
-    assign_order.sort(
-        key=lambda idx: (
-            -max(teacher_jp[int(assignments[idx]["kode"])], class_jp[assignments[idx]["kelas"].strip().lower()]),
-            -(teacher_jp[int(assignments[idx]["kode"])] + class_jp[assignments[idx]["kelas"].strip().lower()]),
-            -int(assignments[idx]["jp"]),
-        )
+def _solve_block_cpsat(assignments, slots, seed, allow_split_3_same_day, time_limit_sec=20.0):
+    day_names, flat_slots, total_slots, overlapping_slots, candidate_pool = _build_block_candidates(
+        slots, allow_split_3_same_day=allow_split_3_same_day
     )
 
-    x = {}
-    y = {}
+    meetings = []
+    twin_groups = defaultdict(list)  # (assign_idx, size) -> list of m_idx
+    teacher_jp = defaultdict(int)
+    class_jp = defaultdict(int)
 
-    teacher_at_slot = defaultdict(list)
-    class_at_slot = defaultdict(list)
-    class_subj_at_day = defaultdict(list)
-
-    for a_idx in assign_order:
-        a = assignments[a_idx]
+    for a_idx, a in enumerate(assignments):
         jp = int(a["jp"])
         kode = int(a["kode"])
         kelas_k = a["kelas"].strip().lower()
         mapel_k = a["mapel"].strip().lower()
-        req_days, min_day_jp, max_day_jp = meeting_bounds(jp)
+        for size in split_meetings(jp):
+            m_idx = len(meetings)
+            meetings.append({
+                "a_idx": a_idx,
+                "kode": kode,
+                "nip": a.get("nip", ""),
+                "guru": a.get("guru", ""),
+                "mapel": a["mapel"],
+                "mapel_key": mapel_k,
+                "kelas": a["kelas"],
+                "kelas_key": kelas_k,
+                "jp": jp,
+                "size": size
+            })
+            twin_groups[(a_idx, size)].append(m_idx)
+            teacher_jp[kode] += size
+            class_jp[kelas_k] += size
 
-        all_x_for_a = []
-        all_y_for_a = []
+    for m in meetings:
+        if not candidate_pool[m["size"]]:
+            return {
+                "status": "failed",
+                "reason": "INFEASIBLE",
+                "message": f"Master slot tidak memiliki kombinasi {m['size']} JP dalam satu hari.",
+                "rows": []
+            }
 
-        for d_idx in range(num_days):
-            d_slots = day_slot_indices[d_idx]
-            yd = model.NewBoolVar(f"y_{a_idx}_{d_idx}")
-            y[(a_idx, d_idx)] = yd
-            all_y_for_a.append(yd)
-            class_subj_at_day[(kelas_k, mapel_k, d_idx)].append(yd)
+    model = cp_model.CpModel()
+    rng = random.Random(seed)
 
-            day_x = []
-            day_starts = []
+    # Buat pemetaan urutan kandidat teracak per ukuran untuk variasi jadwal namun konsisten bagi pertemuan kembar
+    shuffled_cands_by_size = {}
+    for size, cands in candidate_pool.items():
+        ordered = list(cands)
+        rng.shuffle(ordered)
+        shuffled_cands_by_size[size] = ordered
 
-            for pos, s_idx in enumerate(d_slots):
-                xs = model.NewBoolVar(f"x_{a_idx}_{s_idx}")
-                x[(a_idx, s_idx)] = xs
-                day_x.append(xs)
-                all_x_for_a.append(xs)
-                teacher_at_slot[(kode, s_idx)].append(xs)
-                class_at_slot[(kelas_k, s_idx)].append(xs)
+    x_vars = {}
+    choice_index_expr = {}
+    teacher_slot_vars = defaultdict(list)
+    class_slot_vars = defaultdict(list)
+    subj_day_vars = defaultdict(list)
+    subj_meeting_count = defaultdict(int)
 
-                # Menyambung berdasarkan urutan jam_ke (boleh melintasi jam istirahat)
-                if pos == 0:
-                    is_contiguous_from_prev = False
-                else:
-                    prev_slot = flat_slots[d_slots[pos - 1]]
-                    curr_slot = flat_slots[s_idx]
-                    is_contiguous_from_prev = (curr_slot["jam_ke"] == prev_slot["jam_ke"] + 1)
+    for m_idx, m in enumerate(meetings):
+        size = m["size"]
+        kode = m["kode"]
+        kelas_k = m["kelas_key"]
+        subj_k = (kelas_k, m["mapel_key"])
+        subj_meeting_count[subj_k] += 1
 
-                if not is_contiguous_from_prev:
-                    day_starts.append(xs)
-                else:
-                    prev_xs = x[(a_idx, d_slots[pos - 1])]
-                    st = model.NewBoolVar(f"st_{a_idx}_{s_idx}")
-                    model.Add(st >= xs - prev_xs)
-                    model.Add(st <= xs)
-                    model.Add(st <= 1 - prev_xs)
-                    day_starts.append(st)
+        cands = shuffled_cands_by_size[size]
+        m_vars = []
+        idx_terms = []
 
-            day_jp_sum = sum(day_x)
-            day_runs_sum = sum(day_starts)
+        for c_idx, (d_idx, g_idxs) in enumerate(cands):
+            v = model.NewBoolVar(f"x_{m_idx}_{c_idx}")
+            x_vars[(m_idx, c_idx)] = v
+            m_vars.append(v)
+            idx_terms.append(c_idx * v)
 
-            model.Add(day_jp_sum >= min_day_jp * yd)
-            model.Add(day_jp_sum <= max_day_jp * yd)
+            subj_day_vars[(subj_k, d_idx)].append(v)
 
-            # Tahap 1: 1 blok jam_ke utuh per hari pertemuan
-            # Tahap 2: pertemuan 3 JP boleh terbagi 2 blok (2 JP + 1 JP) di hari yang sama,
-            # sedangkan pertemuan 1 JP atau 2 JP tetap 1 blok utuh.
-            model.Add(day_runs_sum >= yd)
-            if allow_split_3_same_day and max_day_jp >= 3:
-                model.Add(day_runs_sum <= day_jp_sum - yd)
-            else:
-                model.Add(day_runs_sum == yd)
+            occupied_expanded = set()
+            for gi in g_idxs:
+                occupied_expanded.update(overlapping_slots[gi])
+            for gi in occupied_expanded:
+                teacher_slot_vars[(kode, gi)].append(v)
+                class_slot_vars[(kelas_k, gi)].append(v)
 
-        model.Add(sum(all_x_for_a) == jp)
-        model.Add(sum(all_y_for_a) == req_days)
+        model.AddExactlyOne(m_vars)
+        choice_index_expr[m_idx] = sum(idx_terms)
 
-    for vars_list in class_subj_at_day.values():
-        if len(vars_list) > 1:
+    # Hapus simetri pertemuan kembar (misal [3, 3] atau [2, 2]) agar solver tidak mengulang permutasi hari
+    for twin_list in twin_groups.values():
+        if len(twin_list) > 1:
+            for i in range(len(twin_list) - 1):
+                model.Add(choice_index_expr[twin_list[i]] + 1 <= choice_index_expr[twin_list[i + 1]])
+
+    # Pertemuan berbeda untuk (kelas, mapel) yang sama wajib di hari berbeda
+    for (subj_k, _d_idx), vars_list in subj_day_vars.items():
+        if subj_meeting_count[subj_k] > 1 and len(vars_list) > 1:
             model.AddAtMostOne(vars_list)
 
-    for (kode, _s_idx), vars_list in teacher_at_slot.items():
+    # Satu guru maksimal 1 kelas per slot (gunakan == 1 jika guru penuh 100%)
+    for (kode, _gi), vars_list in teacher_slot_vars.items():
         if not vars_list:
             continue
         if teacher_jp[kode] == total_slots:
@@ -232,25 +263,14 @@ def _solve_matrix_cpsat(
         elif len(vars_list) > 1:
             model.AddAtMostOne(vars_list)
 
-    for (kelas_k, _s_idx), vars_list in class_at_slot.items():
+    # Satu kelas maksimal 1 mapel per slot (gunakan == 1 jika kelas penuh 100%)
+    for (kelas_k, _gi), vars_list in class_slot_vars.items():
         if not vars_list:
             continue
         if class_jp[kelas_k] == total_slots:
             model.AddExactlyOne(vars_list)
         elif len(vars_list) > 1:
             model.AddAtMostOne(vars_list)
-
-    for s1, s2 in conflict_pairs:
-        for kode in teacher_jp:
-            v1 = teacher_at_slot.get((kode, s1), [])
-            v2 = teacher_at_slot.get((kode, s2), [])
-            if v1 and v2:
-                model.Add(sum(v1) + sum(v2) <= 1)
-        for kelas_k in class_jp:
-            v1 = class_at_slot.get((kelas_k, s1), [])
-            v2 = class_at_slot.get((kelas_k, s2), [])
-            if v1 and v2:
-                model.Add(sum(v1) + sum(v2) <= 1)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = float(time_limit_sec)
@@ -263,22 +283,24 @@ def _solve_matrix_cpsat(
 
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         placed = []
-        for a_idx, a in enumerate(assignments):
-            jp = int(a["jp"])
-            kode = int(a["kode"])
-            for s_idx, s in enumerate(flat_slots):
-                if solver.BooleanValue(x[(a_idx, s_idx)]):
-                    placed.append({
-                        "hari": s["day"],
-                        "waktu": s["waktu"],
-                        "kelas": a["kelas"],
-                        "nip": a.get("nip", ""),
-                        "kode": kode,
-                        "guru": a.get("guru", ""),
-                        "mapel": a["mapel"],
-                        "jam_ke": s["jam_ke"],
-                        "jumlah_jam": jp
-                    })
+        for m_idx, m in enumerate(meetings):
+            cands = shuffled_cands_by_size[m["size"]]
+            for c_idx, (_d_idx, g_idxs) in enumerate(cands):
+                if solver.BooleanValue(x_vars[(m_idx, c_idx)]):
+                    for gi in g_idxs:
+                        s = flat_slots[gi]
+                        placed.append({
+                            "hari": s["day"],
+                            "waktu": s["waktu"],
+                            "kelas": m["kelas"],
+                            "nip": m["nip"],
+                            "kode": m["kode"],
+                            "guru": m["guru"],
+                            "mapel": m["mapel"],
+                            "jam_ke": s["jam_ke"],
+                            "jumlah_jam": m["jp"]
+                        })
+                    break
 
         placed.sort(key=lambda r: (day_names.index(r["hari"]), r["jam_ke"], r["kelas"], r["kode"]))
 
@@ -311,19 +333,21 @@ def _solve_matrix_cpsat(
     if status == cp_model.INFEASIBLE:
         return {
             "status": "failed",
-            "message": "Tidak ada solusi yang memenuhi seluruh batasan pada tahap ini.",
+            "reason": "INFEASIBLE",
+            "message": "Tidak ditemukan kombinasi slot tanpa bentrok (periksa kemungkinan slot bertumpuk di sheet Slot).",
             "rows": []
         }
 
     return {
         "status": "failed",
-        "message": "Batas waktu optimasi CP-SAT tercapai sebelum solusi ditemukan.",
+        "reason": "TIMEOUT",
+        "message": f"Batas waktu pencarian CP-SAT ({int(time_limit_sec)} detik) tercapai sebelum solusi ditemukan.",
         "rows": []
     }
 
 
 # =========================================================
-# 4. ENTRY POINT UTAMA (2 TAHAP: UTUH LALU PECAH 2+1 HARI SAMA)
+# 4. ENTRY POINT UTAMA (2 TAHAP: BLOK UTUH LALU PECAH 2+1 HARI SAMA)
 # =========================================================
 def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
     slots = normalise_slots(slots_by_day)
@@ -340,7 +364,7 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
     num_days = len(slots)
     for a in assignments:
         jp = int(a["jp"])
-        req_days, _, _ = meeting_bounds(jp)
+        req_days = len(split_meetings(jp))
         if req_days > num_days:
             return {
                 "status": "failed",
@@ -352,19 +376,19 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
             }
 
     # TAHAP 1: Pertemuan utuh (jam_ke berurutan, boleh melintasi istirahat), antarpertemuan beda hari
-    res1 = _solve_matrix_cpsat(
+    res1 = _solve_block_cpsat(
         assignments,
         slots,
         seed=seed,
         allow_split_3_same_day=False,
-        time_limit_sec=10.0,
+        time_limit_sec=15.0,
     )
     if res1["status"] == "success":
         res1["warnings"] = []
         return res1
 
     # TAHAP 2: Pertemuan 3 JP boleh dibagi 2 JP + 1 JP di hari yang sama (tidak pernah beda hari)
-    res2 = _solve_matrix_cpsat(
+    res2 = _solve_block_cpsat(
         assignments,
         slots,
         seed=seed,
@@ -379,10 +403,7 @@ def plot_all(assignments, slots_by_day, seed=None, attempts=1000):
 
     return {
         "status": "failed",
-        "message": (
-            "Kombinasi penugasan saat ini tidak memiliki solusi bebas bentrok "
-            "(periksa kemungkinan guru yang mengajar terlalu banyak kelas penuh secara bersamaan)."
-        ),
+        "message": res2["message"],
         "rows": [],
         "warnings": []
     }
