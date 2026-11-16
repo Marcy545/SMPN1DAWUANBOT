@@ -1,12 +1,5 @@
-"""Pengolahan teks absensi: ekstraksi nama siswa per status dan pemilihan slot jadwal aktif.
-
-Pencocokan nama ke daftar siswa (NISN) dilakukan di Code.gs karena daftar siswa berada
-di Google Sheets. Modul ini hanya mengekstrak NAMA per status dari kalimat guru, mis.:
-    "Absensi VII A, Andi dan Rina izin, Budi sakit, Deni alpa, lainnya hadir"
-"""
 import re
 
-# Kata kunci status -> status baku. 'hadir' hanya dipakai sebagai pemutus (tidak dikembalikan).
 STATUS_KATA = {
     "izin": ["izin", "ijin"],
     "sakit": ["sakit"],
@@ -30,7 +23,6 @@ RE_TOKEN = re.compile(r"[a-z']+|&|\+")
 
 
 def to_format_siswa(kelas_resmi):
-    """'VII A' -> '7A' (format kolom Kelas pada sheet Siswa)."""
     if not kelas_resmi:
         return None
     parts = str(kelas_resmi).split()
@@ -38,6 +30,28 @@ def to_format_siswa(kelas_resmi):
         return None
     roman = {"VII": "7", "VIII": "8", "IX": "9"}
     return roman.get(parts[0].upper(), "") + parts[1].upper()
+
+
+def resolve_mapel_guru(existing_schedule, penugasan, kode_guru, kelas_resmi):
+    if kode_guru is None or not kelas_resmi:
+        return None
+
+    k_str = str(kode_guru).strip()
+    kelas_low = kelas_resmi.strip().lower()
+
+    for row in existing_schedule or []:
+        if str(row.get("kode", "")).strip() == k_str and str(row.get("kelas", "")).strip().lower() == kelas_low:
+            mp = str(row.get("mapel", "")).strip()
+            if mp:
+                return mp
+
+    for row in penugasan or []:
+        if str(row.get("kode", "")).strip() == k_str and str(row.get("kelas", "")).strip().lower() == kelas_low:
+            mp = str(row.get("mapel", "")).strip()
+            if mp:
+                return mp
+
+    return None
 
 
 def _normalise(text, buang=()):
@@ -53,17 +67,9 @@ def _normalise(text, buang=()):
 
 
 def parse_status(text, buang=()):
-    """Mengembalikan {'izin': [...], 'sakit': [...], 'alfa': [...]} berisi NAMA (huruf kecil).
-
-    Pola yang didukung:
-      - nama lalu status      : "Andi dan Rina izin, Budi sakit"
-      - status lalu nama      : "izin Andi, Rina; sakit Budi"
-      - campuran satu kalimat : "Andi izin dan Rina sakit"
-      - pemutus               : "lainnya hadir" tidak menghasilkan nama
-    """
     out = {"izin": [], "sakit": [], "alfa": []}
     t = _normalise(text, buang)
-    pending = None  # status yang menunggu nama (pola "izin Andi, Rina")
+    pending = None
 
     def add(status, chunks):
         if status not in out:
@@ -86,65 +92,17 @@ def parse_status(text, buang=()):
             if tok in KEYWORD_TO_STATUS:
                 status = KEYWORD_TO_STATUS[tok]
                 flush()
-                if chunks:                 # nama sebelum kata status: "Andi izin"
+                if chunks:
                     add(status, chunks)
                     chunks = []
                     pending = None
-                else:                      # kata status di depan: "izin Andi"
+                else:
                     pending = status if status != "hadir" else None
             elif tok in SEPARATOR:
                 flush()
             else:
                 words.append(tok)
         flush()
-        if chunks and pending:             # nama setelah kata status / lanjutan daftar: "izin Andi, Rina"
+        if chunks and pending:
             add(pending, chunks)
     return out
-
-
-def _minutes(value):
-    m = re.fullmatch(r"\s*(\d{1,2})[.:](\d{2})\s*", str(value))
-    if not m:
-        raise ValueError(value)
-    return int(m.group(1)) * 60 + int(m.group(2))
-
-
-def _fmt(minutes):
-    return f"{minutes // 60:02d}.{minutes % 60:02d}"
-
-
-def pilih_slot(jadwal, kode, kelas, hari, menit_sekarang):
-    """Hanya mengembalikan slot yang sedang berlangsung; tidak fallback ke slot masa lalu/depan.
-
-    Mengembalikan (jam_mulai, jam_selesai, mapel) untuk satu sesi berurutan (JP yang
-    bersambung dengan mapel yang sama digabung), atau (None, None, None).
-    """
-    rows = []
-    for j in jadwal or []:
-        try:
-            if (int(j.get("kode")) == int(kode)
-                    and str(j.get("kelas")).upper() == str(kelas).upper()
-                    and j.get("hari") == hari):
-                start, end = map(_minutes, re.split(r"\s*-\s*", j["waktu"]))
-                rows.append((int(j.get("jam_ke") or 0), start, end, j.get("mapel")))
-        except (TypeError, ValueError, KeyError):
-            continue
-    rows.sort(key=lambda x: x[1])
-    active = next((i for i, r in enumerate(rows) if r[1] <= menit_sekarang < r[2]), None)
-    if active is None:
-        return None, None, None
-    first = last = active
-    # Perluas ke belakang dan ke depan selama JP bersambung dan mapel sama.
-    while first > 0:
-        a, b = rows[first - 1], rows[first]
-        if a[2] == b[1] and (not a[0] or not b[0] or b[0] == a[0] + 1) and a[3] == b[3]:
-            first -= 1
-        else:
-            break
-    while last + 1 < len(rows):
-        a, b = rows[last], rows[last + 1]
-        if a[2] == b[1] and (not a[0] or not b[0] or b[0] == a[0] + 1) and a[3] == b[3]:
-            last += 1
-        else:
-            break
-    return _fmt(rows[first][1]), _fmt(rows[last][2]), rows[first][3]

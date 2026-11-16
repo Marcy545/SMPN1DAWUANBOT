@@ -1,5 +1,13 @@
 from collections import defaultdict
 
+NON_PLOTTED_SUBJECTS = {
+    "bk",
+    "bp",
+    "bp/bk",
+    "bimbingan konseling",
+    "bimbingan dan konseling",
+}
+
 
 def validate_assignments(master):
     teachers = {
@@ -8,11 +16,10 @@ def validate_assignments(master):
         if str(g.get("kode", "")).strip().isdigit()
     }
 
-    # Simpan nama mapel resmi beserta standar JP dari sheet Mapel
     subject_map = {}
     for name, std_jp in (master.get("mapel_jp") or {}).items():
         clean_name = str(name).strip()
-        if clean_name and int(std_jp) > 0:
+        if clean_name and int(std_jp) >= 0:
             subject_map[clean_name.lower()] = (clean_name, int(std_jp))
 
     class_map = {
@@ -67,6 +74,9 @@ def validate_assignments(master):
                 )
             }
 
+        if jp == 0:
+            continue
+
         if mapel_key not in subject_map:
             return {
                 "status": "failed",
@@ -88,7 +98,6 @@ def validate_assignments(master):
         mapel, expected_jp = subject_map[mapel_key]
         kelas = class_map[kelas_key]
 
-        # Validasi kecocokan JP dengan standar di sheet Mapel
         if jp != expected_jp:
             return {
                 "status": "failed",
@@ -124,6 +133,9 @@ def validate_assignments(master):
                 }
         seen_subject_class[subject_class_key] = kode
 
+        if mapel_key in NON_PLOTTED_SUBJECTS:
+            continue
+
         teacher = teachers[kode]
         teacher_totals[kode] += jp
         class_totals[kelas] += jp
@@ -137,7 +149,6 @@ def validate_assignments(master):
             "jp": jp
         })
 
-    # Cek total kapasitas slot mingguan jika master slots tersedia
     slots = master.get("slots") or {}
     if slots:
         total_weekly_slots = sum(len(v) for v in slots.values())

@@ -1,12 +1,15 @@
 import os
 import hmac
 import re
+import time
+import uuid
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
-try:  # model NER bersifat opsional; regex tetap menjadi cadangan.
+try:
     import spacy
-except ImportError:  # pragma: no cover
+except ImportError:
     spacy = None
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -18,15 +21,13 @@ from . import planner as P
 from . import scheduler as S
 from . import absensi as A
 
-VERSION = "3.2.0"
+VERSION = "4.0.0"
 app = FastAPI(title="Penjadwalan & Absensi SMPN 1 Dawuan", version=VERSION)
 BACKEND_API_KEY = os.getenv("BACKEND_API_KEY", "").strip()
 
 
 @app.middleware("http")
 async def protect_backend(request: Request, call_next):
-    # /health tetap publik untuk health check; endpoint pemrosesan dilindungi jika key dikonfigurasi.
-    # Autentikasi pengguna Telegram TIDAK ditangani di sini: GAS memvalidasi hak akses sebelum memanggil backend.
     if BACKEND_API_KEY and request.url.path != "/health":
         supplied = request.headers.get("X-API-Key", "")
         if not hmac.compare_digest(supplied, BACKEND_API_KEY):
@@ -48,6 +49,18 @@ RE_NIP = re.compile(r"(?<!\d)\d{8,20}(?!\d)")
 RE_JP = re.compile(r"(?<!\d)(\d{1,2})\s*(?:jp|jam(?:\s*pelajaran)?)\b", re.I)
 RE_GURU = re.compile(r"\b(?:pak|bu|bapak|ibu)\s+([A-Za-zÀ-ÿ'’-]+(?:\s+[A-Za-zÀ-ÿ'’-]+){0,4})", re.I)
 RE_MANUAL = A.RE_JAM_MANUAL
+
+PLOT_JOBS: Dict[str, Dict[str, Any]] = {}
+PLOT_JOBS_LOCK = threading.Lock()
+JOB_TTL_SECONDS = 3600
+
+
+def _cleanup_old_jobs():
+    cutoff = time.time() - JOB_TTL_SECONDS
+    with PLOT_JOBS_LOCK:
+        stale = [jid for jid, job in PLOT_JOBS.items() if job.get("created_at", 0) < cutoff]
+        for jid in stale:
+            del PLOT_JOBS[jid]
 
 
 def extract_raw(text):
@@ -83,20 +96,23 @@ class TextReq(BaseReq):
 class PlotReq(BaseReq):
     seed: Optional[int] = None
     attempts: int = 1000
+    async_mode: bool = True
 
 
 class AbsenReq(BaseReq):
     text: str
-    # Kode guru yang sudah diautentikasi oleh GAS (akun Telegram terverifikasi).
-    # Jika diisi, identitas guru TIDAK ditebak dari kalimat.
     kode: Optional[int] = None
-    # Opsional: simulasi waktu "sekarang" (WIB) untuk pengujian, mis. "Senin 07.50".
     now: Optional[str] = None
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "ner_loaded": nlp is not None, "version": VERSION}
+    return {
+        "status": "ok",
+        "ner_loaded": nlp is not None,
+        "cp_sat_loaded": S.HAS_ORTOOLS,
+        "version": VERSION
+    }
 
 
 @app.get("/default-schedule")
@@ -119,22 +135,108 @@ def input_penugasan(req: TextReq):
     return result
 
 
+def _run_plot_worker(job_id: str, assignments: list, slots: dict, seed: Optional[int], attempts: int, assignment_summary: dict):
+    try:
+        result = S.plot_all(assignments, slots, seed=seed, attempts=attempts)
+        with PLOT_JOBS_LOCK:
+            if job_id not in PLOT_JOBS:
+                return
+            if result["status"] != "success":
+                PLOT_JOBS[job_id].update({
+                    "status": "failed",
+                    "finished_at": time.time(),
+                    "message": result.get("message", "Plotting gagal."),
+                    "warnings": result.get("warnings", []),
+                    "assignment_summary": assignment_summary
+                })
+            else:
+                PLOT_JOBS[job_id].update({
+                    "status": "success",
+                    "finished_at": time.time(),
+                    "data": result["rows"],
+                    "summary": result["summary"],
+                    "assignment_summary": assignment_summary,
+                    "warnings": result.get("warnings", [])
+                })
+    except Exception as exc:
+        with PLOT_JOBS_LOCK:
+            if job_id in PLOT_JOBS:
+                PLOT_JOBS[job_id].update({
+                    "status": "failed",
+                    "finished_at": time.time(),
+                    "message": f"Kesalahan internal solver: {exc}",
+                    "warnings": [],
+                    "assignment_summary": assignment_summary
+                })
+
+
 @app.post("/auto-plot")
 def auto_plot(req: PlotReq):
-    # Plotting global: semua baris sheet Penugasan diproses sekaligus.
+    _cleanup_old_jobs()
+
     validation = P.validate_assignments(req.master)
     if validation["status"] != "success":
         return validation
+
     slots = req.master.get("slots") or C.SLOTS
-    result = S.plot_all(validation["assignments"], slots, seed=req.seed, attempts=req.attempts)
-    if result["status"] != "success":
-        return {"status": "failed", "message": result.get("message"),
-                "warnings": result.get("warnings", []), "assignment_summary": validation["summary"]}
-    return {"status": "success", "data": result["rows"], "summary": result["summary"],
-            "assignment_summary": validation["summary"], "warnings": result.get("warnings", [])}
+
+    if not req.async_mode:
+        result = S.plot_all(validation["assignments"], slots, seed=req.seed, attempts=req.attempts)
+        if result["status"] != "success":
+            return {
+                "status": "failed",
+                "message": result.get("message"),
+                "warnings": result.get("warnings", []),
+                "assignment_summary": validation["summary"]
+            }
+        return {
+            "status": "success",
+            "data": result["rows"],
+            "summary": result["summary"],
+            "assignment_summary": validation["summary"],
+            "warnings": result.get("warnings", [])
+        }
+
+    job_id = uuid.uuid4().hex[:12]
+    with PLOT_JOBS_LOCK:
+        PLOT_JOBS[job_id] = {
+            "status": "running",
+            "created_at": time.time(),
+            "assignment_summary": validation["summary"]
+        }
+
+    worker = threading.Thread(
+        target=_run_plot_worker,
+        args=(job_id, validation["assignments"], slots, req.seed, req.attempts, validation["summary"]),
+        daemon=True
+    )
+    worker.start()
+
+    return {
+        "status": "queued",
+        "job_id": job_id,
+        "message": "Penyusunan jadwal dimulai di latar belakang...",
+        "assignment_summary": validation["summary"]
+    }
+
+
+@app.get("/auto-plot/status/{job_id}")
+def auto_plot_status(job_id: str):
+    with PLOT_JOBS_LOCK:
+        job = PLOT_JOBS.get(job_id)
+        if not job:
+            return {
+                "status": "failed",
+                "message": "Job plotting tidak ditemukan atau server sempat restart. Silakan ulangi /autoplot."
+            }
+        resp = dict(job)
+
+    if resp["status"] == "running":
+        resp["elapsed_sec"] = round(time.time() - resp.get("created_at", time.time()), 1)
+    return resp
+
 
 def _now_wib(simulated):
-    """Waktu WIB saat ini; `simulated` berformat 'Senin 07.50' hanya untuk pengujian."""
     if simulated:
         m = re.fullmatch(r"\s*(\S+)\s+(\d{1,2})[.:](\d{2})\s*", simulated)
         if m and m.group(1) in HARI_INDO:
@@ -149,7 +251,7 @@ def auto_absensi(req: AbsenReq):
     resolved = N.resolve_entities(raw, req.text, req.master)
     warnings = list(resolved.get("warnings", []))
 
-    if req.kode is not None:  # identitas dari akun Telegram terverifikasi
+    if req.kode is not None:
         teacher = next((g for g in req.master.get("guru", []) if str(g.get("kode")) == str(req.kode)), None)
         resolved["kode"] = int(req.kode)
         resolved["guru"] = teacher.get("nama") if teacher else resolved.get("guru")
@@ -162,22 +264,34 @@ def auto_absensi(req: AbsenReq):
     if len(kelas_list) > 1:
         warnings.append("Absensi hanya mendukung satu kelas dalam satu permintaan.")
 
-    hari, menit = _now_wib(req.now)
-    jam_mulai = jam_selesai = mapel_jadwal = None
-    if kode is not None and kelas_resmi:
-        jam_mulai, jam_selesai, mapel_jadwal = A.pilih_slot(req.existing, kode, kelas_resmi, hari, menit)
-    if not jam_mulai:
-        m = RE_MANUAL.search(req.text)
-        if m:
-            jam_mulai = m.group(1).replace(":", ".").zfill(5)
-            jam_selesai = m.group(2).replace(":", ".").zfill(5)
+    hari, _menit = _now_wib(req.now)
+    mapel_guru = A.resolve_mapel_guru(
+        req.existing,
+        req.master.get("penugasan", []),
+        kode,
+        kelas_resmi,
+    )
 
-    status = A.parse_status(req.text, buang=[raw.get("GURU"), raw.get("KELAS"), raw.get("MAPEL"), raw.get("NIP"),
-                                              resolved.get("guru"), resolved.get("mapel"),
-                                              *(resolved.get("kelas") or [])])
-    return {"status": "success", "warnings": warnings, "data": {
-        "kode": kode, "nip": resolved.get("nip"), "guru": resolved.get("guru"),
-        "kelas": A.to_format_siswa(kelas_resmi), "kelas_resmi": kelas_resmi,
-        "mapel": resolved.get("mapel") or mapel_jadwal, "hari_dibaca": hari,
-        "jamMulai": jam_mulai, "jamSelesai": jam_selesai,
-        "izin": status["izin"], "sakit": status["sakit"], "alfa": status["alfa"]}}
+    status = A.parse_status(
+        req.text,
+        buang=[
+            raw.get("GURU"), raw.get("KELAS"), raw.get("MAPEL"), raw.get("NIP"),
+            resolved.get("guru"), resolved.get("mapel"), *(resolved.get("kelas") or [])
+        ]
+    )
+    return {
+        "status": "success",
+        "warnings": warnings,
+        "data": {
+            "kode": kode,
+            "nip": resolved.get("nip"),
+            "guru": resolved.get("guru"),
+            "kelas": A.to_format_siswa(kelas_resmi),
+            "kelas_resmi": kelas_resmi,
+            "mapel": resolved.get("mapel") or mapel_guru,
+            "hari_dibaca": hari,
+            "izin": status["izin"],
+            "sakit": status["sakit"],
+            "alfa": status["alfa"]
+        }
+    }

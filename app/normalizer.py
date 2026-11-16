@@ -98,8 +98,6 @@ def get_master_classes(master):
 def parse_kelas(text, master=None):
     text = str(text or "").upper()
     found = set()
-
-    # Rentang kelas: VII A sampai VII E, VIII A-E.
     pattern_range = re.compile(
         r"\b(VII|VIII|IX|7|8|9)\s*([A-E])"
         r"\s*(?:SAMPAI|HINGGA|S/D|SD|-)\s*"
@@ -121,8 +119,6 @@ def parse_kelas(text, master=None):
 
     for start, end in reversed(spans):
         text = text[:start] + " " * (end - start) + text[end:]
-
-    # Kelas spesifik: VII A, VIII B, IX C.
     pattern_specific = re.compile(
         r"\b(VII|VIII|IX|7|8|9)\s*([A-E])\b"
     )
@@ -137,8 +133,6 @@ def parse_kelas(text, master=None):
 
     for start, end in reversed(spans):
         text = text[:start] + " " * (end - start) + text[end:]
-
-    # Tingkat tanpa huruf otomatis menjadi A-E.
     for match in re.finditer(r"\b(VII|VIII|IX|7|8|9)\b", text):
         grade = normalize_grade(match.group(1))
 
@@ -265,8 +259,6 @@ def parse_jp(text, raw=None):
 
 
 def resolve_entities(raw=None, text=None, master=None):
-    # Kompatibilitas dengan pemanggilan lama:
-    # resolve_entities(text, master)
     if isinstance(raw, str) and isinstance(text, dict) and master is None:
         master = text
         text = raw
