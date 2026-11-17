@@ -47,7 +47,10 @@ if spacy is not None:
 
 RE_NIP = re.compile(r"(?<!\d)\d{8,20}(?!\d)")
 RE_JP = re.compile(r"(?<!\d)(\d{1,2})\s*(?:jp|jam(?:\s*pelajaran)?)\b", re.I)
-RE_GURU = re.compile(r"\b(?:pak|bu|bapak|ibu)\s+([A-Za-zÀ-ÿ'’-]+(?:\s+[A-Za-zÀ-ÿ'’-]+){0,4})", re.I)
+RE_GURU = re.compile(
+    r"\b(?:pak|bu|bapak|ibu)\s+((?:(?!(?:mengajar|ngajar|ampu|mengampu|di|kelas|mapel)\b)[A-Za-zÀ-ÿ'’.-]+(?:\s+|$)){1,4})",
+    re.I
+)
 RE_MANUAL = A.RE_JAM_MANUAL
 
 PLOT_JOBS: Dict[str, Dict[str, Any]] = {}
@@ -74,8 +77,9 @@ def extract_raw(text):
     m_nip = RE_NIP.search(text)
     m_jp = RE_JP.search(text)
     m_guru = RE_GURU.search(text)
+    guru_regex = m_guru.group(1).strip() if m_guru else None
     return {
-        "GURU": (spans.get("GURU") or [None])[0] or (m_guru.group(1) if m_guru else None),
+        "GURU": (spans.get("GURU") or [None])[0] or guru_regex,
         "NIP": (spans.get("NIP") or [None])[0] or (m_nip.group(0) if m_nip else None),
         "MAPEL": (spans.get("MAPEL") or [None])[0],
         "KELAS": " ".join(spans.get("KELAS", [])) or None,
@@ -96,7 +100,7 @@ class TextReq(BaseReq):
 class PlotReq(BaseReq):
     seed: Optional[int] = None
     attempts: int = 1000
-    async_mode: bool = True
+    async_mode: bool = False
 
 
 class AbsenReq(BaseReq):
